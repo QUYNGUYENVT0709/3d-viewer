@@ -3666,8 +3666,102 @@
       let allProjectsRegistry = [];
 
       const R2_CDN_BASE = 'https://cdn3d.ltfdecor.com';
+      const API_3D_RELAY_BASE = 'https://api.ltfdecor.com/api/v1/public/3d';
       const GITHUB_RAW_BASE = 'https://raw.githubusercontent.com/QUYNGUYENVT0709/3d-viewer/main';
+      const LTF_3D_CACHE_NAME = 'ltf-3d-viewer-cache-v1';
+      const LTF_3D_MAX_CACHED_PROJECTS = 3;
       let targetProjectName = '';
+
+      function isR2BypassActive() {
+        try {
+          const until = parseInt(sessionStorage.getItem('ltf_r2_bypass_until') || '0', 10);
+          return Number.isFinite(until) && Date.now() < until;
+        } catch (e) {
+          return false;
+        }
+      }
+
+      function markR2Bypass(minutes = 30) {
+        try {
+          sessionStorage.setItem('ltf_r2_bypass_until', String(Date.now() + minutes * 60 * 1000));
+        } catch (e) {}
+      }
+
+      function buildApiRelayUrl(relPath) {
+        if (!relPath || typeof relPath !== 'string') return null;
+        const m = relPath.match(/^projects\/([0-9A-Za-z_-]{1,64})\/(model\.glb|boards_data\.json)$/i);
+        if (!m) return null;
+        return `${API_3D_RELAY_BASE}/${encodeURIComponent(m[1])}/${m[2].toLowerCase()}`;
+      }
+
+      async function fetchWithHeadTimeout(url, headTimeoutMs = 4000, init = {}) {
+        const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        let timerId = null;
+        if (ctrl && headTimeoutMs > 0) {
+          timerId = setTimeout(() => {
+            try { ctrl.abort(); } catch (e) {}
+          }, headTimeoutMs);
+        }
+        try {
+          const res = await fetch(url, Object.assign({}, init, ctrl ? { signal: ctrl.signal } : {}));
+          if (timerId) { clearTimeout(timerId); timerId = null; }
+          return res;
+        } catch (err) {
+          if (timerId) { clearTimeout(timerId); timerId = null; }
+          throw err;
+        }
+      }
+
+      async function readCached3dEntry(cacheKey) {
+        try {
+          if (typeof caches === 'undefined') return null;
+          const cache = await caches.open(LTF_3D_CACHE_NAME);
+          const match = await cache.match(cacheKey);
+          if (!match || !match.ok) return null;
+          const etag = match.headers.get('X-Ltf-Etag') || match.headers.get('ETag') || '';
+          const buf = await match.arrayBuffer();
+          if (!buf || buf.byteLength < 32) return null;
+          return { buffer: buf, etag };
+        } catch (e) {
+          return null;
+        }
+      }
+
+      async function writeCached3dEntry(cacheKey, arrayBuffer, etag) {
+        try {
+          if (typeof caches === 'undefined' || !arrayBuffer || arrayBuffer.byteLength < 32) return;
+          const cache = await caches.open(LTF_3D_CACHE_NAME);
+          const headers = new Headers({
+            'Content-Type': 'model/gltf-binary',
+            'X-Ltf-Cached-At': String(Date.now())
+          });
+          if (etag) headers.set('X-Ltf-Etag', etag);
+          await cache.put(cacheKey, new Response(arrayBuffer.slice(0), { status: 200, headers }));
+          // Giữ tối đa 3 công trình gần nhất trong Cache điện thoại để không tốn bộ nhớ máy
+          const keys = await cache.keys();
+          if (keys.length > LTF_3D_MAX_CACHED_PROJECTS) {
+            const entries = [];
+            for (const k of keys) {
+              const r = await cache.match(k);
+              const ts = r ? parseInt(r.headers.get('X-Ltf-Cached-At') || '0', 10) : 0;
+              entries.push({ key: k, ts: Number.isFinite(ts) ? ts : 0 });
+            }
+            entries.sort((a, b) => a.ts - b.ts);
+            const toDelete = entries.length - LTF_3D_MAX_CACHED_PROJECTS;
+            for (let i = 0; i < toDelete; i++) {
+              await cache.delete(entries[i].key);
+            }
+          }
+        } catch (e) {}
+      }
+
+      async function deleteCached3dEntry(cacheKey) {
+        try {
+          if (typeof caches === 'undefined') return;
+          const cache = await caches.open(LTF_3D_CACHE_NAME);
+          await cache.delete(cacheKey);
+        } catch (e) {}
+      }
 
       function formatFallbackProjectTitle(slug) {
         if (!slug) return '';
@@ -4301,27 +4395,40 @@
         }
       }
 
-      // 3. TẢI DỮ LIỆU METADATA BOARDS (Ưu tiên Cloudflare R2 CDN -> tự động fallback GitHub Pages / Git Raw cho tem cũ)
+      // 3. TẢI DỮ LIỆU METADATA BOARDS (Ưu tiên R2 CDN 0đ -> chuyển mạch tức thì qua Google Singapore Relay nếu nhà mạng VN chặn Cloudflare -> GitHub)
       async function loadBoardsData(jsonPath = 'boards_data.json') {
         const ts = Date.now();
         const isAbs = typeof jsonPath === 'string' && /^https?:\/\//i.test(jsonPath);
         const sep = jsonPath.includes('?') ? '&' : '?';
-        const tryPaths = isAbs
-          ? [`${jsonPath}${sep}t=${ts}`]
-          : [
-              `${R2_CDN_BASE}/${jsonPath}${sep}t=${ts}`,
-              `${jsonPath}${sep}t=${ts}`,
-              `${GITHUB_RAW_BASE}/${jsonPath}${sep}t=${ts}`
-            ];
-        for (const p of tryPaths) {
+        const apiRelayUrl = isAbs ? null : buildApiRelayUrl(jsonPath);
+
+        const candidates = [];
+        if (isAbs) {
+          candidates.push({ url: `${jsonPath}${sep}t=${ts}`, kind: 'abs', timeout: 8000 });
+        } else {
+          const skipR2 = isR2BypassActive();
+          if (!skipR2) {
+            candidates.push({ url: `${R2_CDN_BASE}/${jsonPath}${sep}t=${ts}`, kind: 'r2', timeout: 3500 });
+          }
+          if (apiRelayUrl) {
+            candidates.push({ url: `${apiRelayUrl}?t=${ts}`, kind: 'relay', timeout: 8000 });
+          }
+          if (skipR2) {
+            candidates.push({ url: `${R2_CDN_BASE}/${jsonPath}${sep}t=${ts}`, kind: 'r2', timeout: 5000 });
+          }
+          candidates.push({ url: `${jsonPath}${sep}t=${ts}`, kind: 'gh', timeout: 6000 });
+          candidates.push({ url: `${GITHUB_RAW_BASE}/${jsonPath}${sep}t=${ts}`, kind: 'raw', timeout: 7000 });
+        }
+
+        for (const item of candidates) {
           try {
-            const res = await fetch(p);
+            const res = await fetchWithHeadTimeout(item.url, item.timeout);
             if (res.ok) {
               const data = await res.json();
               if (Array.isArray(data)) {
-                data.forEach(item => {
-                  const idx = parseInt(item.board_index, 10);
-                  if (!isNaN(idx)) boardsData[idx] = item;
+                data.forEach(entry => {
+                  const idx = parseInt(entry.board_index, 10);
+                  if (!isNaN(idx)) boardsData[idx] = entry;
                 });
               } else if (typeof data === 'object' && data !== null) {
                 if (data.project_name && String(data.project_name).trim()) {
@@ -4331,9 +4438,9 @@
                 }
                 const list = data.boards || data;
                 if (Array.isArray(list)) {
-                  list.forEach(item => {
-                    const idx = parseInt(item.board_index, 10);
-                    if (!isNaN(idx)) boardsData[idx] = item;
+                  list.forEach(entry => {
+                    const idx = parseInt(entry.board_index, 10);
+                    if (!isNaN(idx)) boardsData[idx] = entry;
                   });
                 } else if (typeof list === 'object') {
                   boardsData = list;
@@ -4345,7 +4452,10 @@
               break;
             }
           } catch (e) {
-            console.warn("Không tìm thấy boards_data.json từ:", p);
+            if (item.kind === 'r2') {
+              markR2Bypass(30);
+            }
+            console.warn("Không tải được boards_data.json từ:", item.url, e && e.message ? e.message : e);
           }
         }
       }
@@ -4448,18 +4558,15 @@
         return outGeo;
       }
 
-      // 4. TẢI FILE 3D GLB/GLTF (Ưu tiên Cloudflare R2 CDN -> tự động fallback GitHub Pages -> GitHub Raw cho tem cũ)
-      function loadGlbModel(source, fallbackStep = 0, originalRelPath = null) {
+      // 4. TẢI FILE 3D GLB/GLTF:
+      //    - Cache cục bộ trên điện thoại (quét tem thứ 2 mở 0.2s, 0 byte mạng) + kiểm tra ETag ngầm
+      //    - Chuyển mạch thông minh 4 tầng: R2 CDN (0đ, TTFB 4s) -> Google Singapore Relay (bất tử ở VN) -> GitHub Pages -> GitHub Raw
+      function loadGlbModel(source, fallbackStep = 0, originalRelPath = null, bypassLocalCache = false) {
         const isRelStr = (typeof source === 'string' && !/^https?:\/\//i.test(source));
         const relPath = originalRelPath || (isRelStr ? source : null);
-        let loadTarget = source;
-        if (isRelStr && fallbackStep === 0) {
-          loadTarget = `${R2_CDN_BASE}/${source}?t=${Date.now()}`;
-        }
-        const loadingTitle = fallbackStep === 0
-          ? "Đang tải mô hình 3D..."
-          : (fallbackStep === 1 ? "Đang tải từ kho dự phòng..." : "Đang đồng bộ trực tiếp từ Git...");
-        setLoading(true, loadingTitle, "Vui lòng đợi giây lát");
+        const cacheKey = relPath ? `https://ltf-cache.local/${relPath}` : null;
+
+        setLoading(true, "Đang tải mô hình 3D...", "Vui lòng đợi giây lát");
         const loader = new THREE.GLTFLoader();
 
         const loadSuccess = function(gltf) {
@@ -4816,24 +4923,7 @@
           }
         };
 
-        const loadError = function(error) {
-          console.warn("Không tải được đường dẫn:", loadTarget, error);
-
-          // 1. Waterfall tự động: R2 CDN (step 0) -> GitHub Pages (step 1) -> GitHub Raw (step 2)
-          if (relPath && fallbackStep === 0) {
-            const ghPagesUrl = `${relPath}?t=${Date.now()}`;
-            console.log("Không thấy trên R2 (dự án cũ), tự chuyển sang GitHub Pages:", ghPagesUrl);
-            loadGlbModel(ghPagesUrl, 1, relPath);
-            return;
-          }
-          if (relPath && fallbackStep === 1) {
-            const rawUrl = `${GITHUB_RAW_BASE}/${relPath}?t=${Date.now()}`;
-            console.log("GitHub Pages chưa hoàn tất build, tự động chuyển sang Git Raw:", rawUrl);
-            loadGlbModel(rawUrl, 2, relPath);
-            return;
-          }
-
-          // 2. Nếu vẫn đang upload hoặc mạng lag, hiển thị thông báo đồng bộ kèm đếm ngược tự động thử lại
+        const showSyncEmptyState = function(diagCode) {
           setLoading(false);
           const emptyBox = document.getElementById('emptyState');
           if (emptyBox) {
@@ -4843,8 +4933,9 @@
             if (h3) h3.textContent = projTitle ? `Đang đồng bộ: ${projTitle}` : "Chưa có mô hình 3D";
             const p = emptyBox.querySelector('p');
             if (p) {
+              const diagLine = diagCode ? `<br><span style="font-size:11px;opacity:0.65;">Mã: ${diagCode}</span>` : '';
               p.innerHTML = `Mô hình 3D đang được đồng bộ lên máy chủ CDN.<br>` +
-                            `Hệ thống sẽ <strong>tự động thử lại</strong> sau <span id="retryCountdown" style="color:#0284c7;font-weight:700;">5</span> giây...`;
+                            `Hệ thống sẽ <strong>tự động thử lại</strong> sau <span id="retryCountdown" style="color:#0284c7;font-weight:700;">5</span> giây...${diagLine}`;
               let countdown = 5;
               const timer = setInterval(() => {
                 countdown--;
@@ -4854,17 +4945,150 @@
                   clearInterval(timer);
                   emptyBox.classList.remove('active');
                   const retryRel = relPath || `projects/${targetProjectSlug}/model.glb`;
-                  loadGlbModel(retryRel, 0, retryRel);
+                  loadGlbModel(retryRel, 0, retryRel, true);
                 }
               }, 1000);
             }
           }
         };
 
-        if (typeof loadTarget === 'string') {
-          loader.load(loadTarget, loadSuccess, loadProgress, loadError);
-        } else if (loadTarget instanceof ArrayBuffer) {
-          loader.parse(loadTarget, '', loadSuccess, loadError);
+        const loadError = function(error) {
+          console.warn("Lỗi nạp/giải mã mô hình 3D:", error);
+          showSyncEmptyState(error && error.message ? String(error.message).slice(0, 42) : 'LOAD_ERR');
+        };
+
+        async function readArrayBufferWithProgress(res) {
+          const total = parseInt(res.headers.get('Content-Length') || '0', 10);
+          if (!res.body || typeof res.body.getReader !== 'function') {
+            return await res.arrayBuffer();
+          }
+          const reader = res.body.getReader();
+          const chunks = [];
+          let received = 0;
+          const subEl = document.getElementById('loadingSub');
+          while (true) {
+            const step = await reader.read();
+            if (step.done) break;
+            if (step.value) {
+              chunks.push(step.value);
+              received += step.value.byteLength;
+              if (subEl) {
+                if (total > 0 && received <= total) {
+                  const pct = Math.min(99, Math.round((received / total) * 100));
+                  subEl.textContent = `Đã tải ${pct}%`;
+                } else {
+                  const mb = (received / 1048576).toFixed(1);
+                  subEl.textContent = `Đã tải ${mb} MB...`;
+                }
+              }
+            }
+          }
+          const out = new Uint8Array(received);
+          let offset = 0;
+          for (const c of chunks) {
+            out.set(c, offset);
+            offset += c.byteLength;
+          }
+          return out.buffer;
+        }
+
+        async function verifyCacheFreshnessInBackground(rel, key, cachedEtag) {
+          if (!cachedEtag || !rel || !key) return;
+          const relayUrl = buildApiRelayUrl(rel);
+          const checkUrl = isR2BypassActive() && relayUrl ? relayUrl : `${R2_CDN_BASE}/${rel}`;
+          try {
+            const headRes = await fetchWithHeadTimeout(checkUrl, 3500, { method: 'HEAD', cache: 'no-cache' });
+            if (!headRes.ok) return;
+            const liveEtag = headRes.headers.get('ETag') || '';
+            if (liveEtag && liveEtag !== cachedEtag) {
+              console.log("Phát hiện bản 3D mới trên Cloud, tự làm mới bộ đệm:", liveEtag);
+              await deleteCached3dEntry(key);
+              loadGlbModel(rel, 0, rel, true);
+            }
+          } catch (e) {}
+        }
+
+        async function runSmartGlbDownload() {
+          // 1. Ưu tiên đọc từ bộ nhớ đệm trên chính điện thoại (0.2s, 0 byte mạng cho model lớn!)
+          if (cacheKey && !bypassLocalCache) {
+            const cached = await readCached3dEntry(cacheKey);
+            if (cached && cached.buffer) {
+              setLoading(true, "Đang mở mô hình 3D...", "Nạp nhanh từ bộ nhớ máy");
+              try {
+                loader.parse(cached.buffer, '', (gltf) => {
+                  loadSuccess(gltf);
+                  verifyCacheFreshnessInBackground(relPath, cacheKey, cached.etag);
+                }, async () => {
+                  await deleteCached3dEntry(cacheKey);
+                  loadGlbModel(relPath, 0, relPath, true);
+                });
+                return;
+              } catch (e) {
+                await deleteCached3dEntry(cacheKey);
+              }
+            }
+          }
+
+          // 2. Xây dựng chuỗi nguồn tải 4 tầng (0đ R2 trước -> tự chuyển Google Singapore nếu bị chặn -> GitHub)
+          const sources = [];
+          const bust = bypassLocalCache ? `?t=${Date.now()}` : '';
+          if (relPath) {
+            const relayUrl = buildApiRelayUrl(relPath);
+            const skipR2 = isR2BypassActive();
+            if (!skipR2) {
+              sources.push({ url: `${R2_CDN_BASE}/${relPath}${bust}`, kind: 'r2', title: "Đang tải mô hình 3D...", timeout: 4200 });
+            }
+            if (relayUrl) {
+              sources.push({ url: `${relayUrl}${bust}`, kind: 'relay', title: "Đang tải qua tuyến dự phòng nhanh...", timeout: 12000 });
+            }
+            if (skipR2) {
+              sources.push({ url: `${R2_CDN_BASE}/${relPath}${bust}`, kind: 'r2', title: "Đang thử lại máy chủ CDN...", timeout: 6000 });
+            }
+            sources.push({ url: `${relPath}${bust || `?t=${Date.now()}`}`, kind: 'gh', title: "Đang tải từ kho dự phòng...", timeout: 8000 });
+            sources.push({ url: `${GITHUB_RAW_BASE}/${relPath}?t=${Date.now()}`, kind: 'raw', title: "Đang đồng bộ trực tiếp từ Git...", timeout: 10000 });
+          } else {
+            sources.push({ url: source, kind: 'abs', title: "Đang tải mô hình 3D...", timeout: 12000 });
+          }
+
+          let lastCode = 'NETWORK_ERR';
+          for (const src of sources) {
+            setLoading(true, src.title, "Đang kết nối...");
+            try {
+              const res = await fetchWithHeadTimeout(src.url, src.timeout, { mode: 'cors' });
+              if (!res.ok) {
+                lastCode = `${src.kind.toUpperCase()}_${res.status}`;
+                console.warn(`Nguồn ${src.kind} trả về HTTP ${res.status}:`, src.url);
+                continue;
+              }
+              const etag = res.headers.get('ETag') || '';
+              const buf = await readArrayBufferWithProgress(res);
+              if (!buf || buf.byteLength < 32) {
+                lastCode = `${src.kind.toUpperCase()}_EMPTY`;
+                continue;
+              }
+              if (cacheKey) {
+                writeCached3dEntry(cacheKey, buf, etag);
+              }
+              setLoading(true, "Đang dựng mô hình 3D...", "Sắp xong...");
+              loader.parse(buf, '', loadSuccess, loadError);
+              return;
+            } catch (err) {
+              const isAbort = err && err.name === 'AbortError';
+              lastCode = `${src.kind.toUpperCase()}_${isAbort ? 'TIMEOUT' : 'NET'}`;
+              if (src.kind === 'r2') {
+                markR2Bypass(30);
+              }
+              console.warn(`Nguồn ${src.kind} không phản hồi (${lastCode}), chuyển nguồn kế tiếp:`, src.url);
+            }
+          }
+
+          showSyncEmptyState(lastCode);
+        }
+
+        if (typeof source === 'string') {
+          runSmartGlbDownload();
+        } else if (source instanceof ArrayBuffer) {
+          loader.parse(source, '', loadSuccess, loadError);
         }
       }
 
