@@ -3671,6 +3671,7 @@
       const LTF_3D_CACHE_NAME = 'ltf-3d-viewer-cache-v1';
       const LTF_3D_MAX_CACHED_PROJECTS = 3;
       let targetProjectName = '';
+      let healedProjectSlug = null;
 
       function isR2BypassActive() {
         try {
@@ -3814,6 +3815,7 @@
           return;
         }
         targetProjectSlug = slug;
+        healedProjectSlug = null;
         document.getElementById('displayProjectName').textContent = displayName || slug;
         loadBoardsData(`projects/${slug}/boards_data.json`);
         loadGlbModel(`projects/${slug}/model.glb`);
@@ -4424,6 +4426,10 @@
           try {
             const res = await fetchWithHeadTimeout(item.url, item.timeout);
             if (res.ok) {
+              const resolvedHdr = res.headers.get('X-Ltf-Resolved-Slug');
+              if (resolvedHdr && /^[0-9A-Za-z_-]{1,64}$/.test(resolvedHdr.trim())) {
+                healedProjectSlug = resolvedHdr.trim();
+              }
               const data = await res.json();
               if (Array.isArray(data)) {
                 data.forEach(entry => {
@@ -4431,6 +4437,9 @@
                   if (!isNaN(idx)) boardsData[idx] = entry;
                 });
               } else if (typeof data === 'object' && data !== null) {
+                if (!healedProjectSlug && data.project_slug && /^[0-9A-Za-z_-]{1,64}$/.test(String(data.project_slug).trim())) {
+                  healedProjectSlug = String(data.project_slug).trim();
+                }
                 if (data.project_name && String(data.project_name).trim()) {
                   targetProjectName = String(data.project_name).trim();
                   const nameEl = document.getElementById('displayProjectName');
@@ -4944,6 +4953,9 @@
                 if (countdown <= 0) {
                   clearInterval(timer);
                   emptyBox.classList.remove('active');
+                  if (Object.keys(boardsData).length === 0 && targetProjectSlug) {
+                    loadBoardsData(targetJsonFile || `projects/${targetProjectSlug}/boards_data.json`);
+                  }
                   const retryRel = relPath || `projects/${targetProjectSlug}/model.glb`;
                   loadGlbModel(retryRel, 0, retryRel, true);
                 }
@@ -5051,14 +5063,30 @@
           }
 
           let lastCode = 'NETWORK_ERR';
-          for (const src of sources) {
+          let triedHealedR2 = false;
+          for (let sIdx = 0; sIdx < sources.length; sIdx++) {
+            const src = sources[sIdx];
             setLoading(true, src.title, "Đang kết nối...");
             try {
               const res = await fetchWithHeadTimeout(src.url, src.timeout, { mode: 'cors' });
               if (!res.ok) {
                 lastCode = `${src.kind.toUpperCase()}_${res.status}`;
                 console.warn(`Nguồn ${src.kind} trả về HTTP ${res.status}:`, src.url);
+                // Nếu R2 trả 404 vì tem QR cũ thiếu tiền tố uXXXXXX_, nhưng boards_data đã Auto-Heal ra slug chuẩn -> ưu tiên tải R2 0đ ngay!
+                if (src.kind === 'r2' && res.status === 404 && !triedHealedR2 && healedProjectSlug && healedProjectSlug !== targetProjectSlug) {
+                  triedHealedR2 = true;
+                  sources.splice(sIdx + 1, 0, {
+                    url: `${R2_CDN_BASE}/projects/${encodeURIComponent(healedProjectSlug)}/model.glb${bust}`,
+                    kind: 'r2',
+                    title: "Đang tải mô hình 3D...",
+                    timeout: 4200
+                  });
+                }
                 continue;
+              }
+              const resolvedHdr = res.headers.get('X-Ltf-Resolved-Slug');
+              if (resolvedHdr && /^[0-9A-Za-z_-]{1,64}$/.test(resolvedHdr.trim())) {
+                healedProjectSlug = resolvedHdr.trim();
               }
               const etag = res.headers.get('ETag') || '';
               const buf = await readArrayBufferWithProgress(res);
@@ -7073,8 +7101,8 @@
         if (pMatch) {
           const targetSlug = decodeURIComponent(pMatch[1]).trim();
           const targetId = iMatch ? parseInt(iMatch[1], 10) : null;
-          // Nếu mã tem thuộc dự án khác với dự án đang mở -> chuyển dự án chuẩn xác
-          if (targetSlug && targetSlug !== targetProjectSlug) {
+          // Nếu mã tem thuộc dự án khác với dự án đang mở (kể cả đã Auto-Heal tiền tố) -> chuyển dự án chuẩn xác
+          if (targetSlug && targetSlug !== targetProjectSlug && (!healedProjectSlug || targetSlug !== healedProjectSlug)) {
             window.location.href = targetId ? `?p=${encodeURIComponent(targetSlug)}&i=${targetId}` : `?p=${encodeURIComponent(targetSlug)}`;
             return;
           }
